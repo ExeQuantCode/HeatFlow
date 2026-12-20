@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [2.3.0] - 2026-12-20
+### Added
+- Runtime linear-solver controls in `param.in`: `solver_rtol` (default `1e-10`) and `solver_maxit` (default `500000`)
+- Sparse precomputed caches for time-independent boundary contributions, heated cells, and Cattaneo coefficients
+- Persistent per-timestep work buffers and output packing buffers
+- Row-based matrix assembly that computes each cell's face conductivities once and reuses them for all neighbours
+- Per-material-property lookup cache during setup
+- Benchmark harness under `benchmarks/` for start-to-finish timing, RSS memory-over-time traces, numerical comparison, and plots
+- Optional phase timing output (`time to complete simulation=`) in the main program
+
+### Changed
+- PETSc matrix and preconditioner are assembled/uploaded once and reused for all timesteps; the per-step matrix value-change scan and repeated allocations were removed
+- PETSc vectors are updated with contiguous array accessors instead of chunked value scatter/gather calls
+- CSR row/column indices now use 32-bit integers with explicit overflow checks; duplicate PETSc index copies and retained solver copies were removed
+- The per-cell derived-type grid is released after setup when `TempDepProp = 0`, after caches and the matrix have been built
+- Compact output packing only runs on timesteps that write output or check steady state; `final_print` is no longer called twice on the final timestep
+- Default solver relative tolerance is now `1e-10` instead of `1e-32`, validated against tight-tolerance reference solutions (output fields agree to output precision, ~1e-8 relative)
+- PETSc `< 3.16` builds use the compatible `VecGetArrayF90`/`VecRestoreArrayF90` accessor interface
+
+### Removed
+- Unused `Temp_cur` and `Q_P` global arrays and their updates
+- Per-timestep automatic arrays and temporary allocations in `simulate` and `data_write`
+- Double-copy CSR trimming (`trim_csr_arrays`) during setup
+- Duplicate matrix/index copies held by the PETSc solver for change detection
+
+### Fixed
+- `boundary()` now explicitly zeroes its output before accumulating boundary terms
+- Builds against older PETSc versions no longer fail on newer-only vector array accessor names
+
 ## [2.2.0] - 2026-11-12
 ### Added
 - Makefile BLAS/LAPACK auto-detection across Accelerate, OpenBLAS, MKL, conda, Homebrew, system and reference libraries, with `BLAS_BACKEND`, `BLAS_LIBS` and `BLAS=0` overrides

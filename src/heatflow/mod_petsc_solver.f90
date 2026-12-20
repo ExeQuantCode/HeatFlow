@@ -17,6 +17,20 @@ module petsc_solver
 #define HF_KSP_IS_NULL(a) ((a) /= PETSC_NULL_KSP)
 #endif
 
+! PETSc < 3.16 used the explicit ...F90 array accessors; newer versions
+! provide the generic Fortran-pointer interface under VecGetArray etc.
+#if (PETSC_VERSION_MAJOR > 3) || ((PETSC_VERSION_MAJOR == 3) && (PETSC_VERSION_MINOR >= 16))
+#define HF_VEC_GET_ARRAY(v, a, ierr) call VecGetArray(v, a, ierr)
+#define HF_VEC_RESTORE_ARRAY(v, a, ierr) call VecRestoreArray(v, a, ierr)
+#define HF_VEC_GET_ARRAY_READ(v, a, ierr) call VecGetArrayRead(v, a, ierr)
+#define HF_VEC_RESTORE_ARRAY_READ(v, a, ierr) call VecRestoreArrayRead(v, a, ierr)
+#else
+#define HF_VEC_GET_ARRAY(v, a, ierr) call VecGetArrayF90(v, a, ierr)
+#define HF_VEC_RESTORE_ARRAY(v, a, ierr) call VecRestoreArrayF90(v, a, ierr)
+#define HF_VEC_GET_ARRAY_READ(v, a, ierr) call VecGetArrayReadF90(v, a, ierr)
+#define HF_VEC_RESTORE_ARRAY_READ(v, a, ierr) call VecRestoreArrayReadF90(v, a, ierr)
+#endif
+
   use petscksp
 #endif
   use mpi
@@ -25,6 +39,8 @@ module petsc_solver
   private
   public :: petsc_init, petsc_finalize, solve_petsc_csr, petsc_cleanup, petsc_is_root, petsc_world_size
   public :: petsc_available, petsc_gpu_available
+  public :: petsc_setup_matrix, solve_petsc_rhs, petsc_matrix_ready, petsc_invalidate_matrix
+  public :: petsc_last_stats
 
   ! ===== PRECONDITIONER SELECTION =====
   ! Selected at runtime via the "solver" input flag (see mod_inputs):
@@ -48,6 +64,7 @@ module petsc_solver
   Vec, save :: xx_saved
   KSP, save :: ksp_saved
   logical, save :: initialized = .false.
+  logical, save :: matrix_current = .false.
   logical, save :: use_gpu_backend = .false.
   logical, save :: backend_saved = .false.
   integer, save :: n_saved = 0
@@ -55,11 +72,11 @@ module petsc_solver
   integer, save :: comm_size_saved = 1
   integer, save :: row_start_saved = 1
   integer, save :: row_end_saved = 0
-  PetscInt, allocatable, save :: ia_saved(:), ja_saved(:)
-  PetscScalar, allocatable, save :: aval_saved(:)
-  PetscInt, allocatable, save :: diag_nnz_saved(:), offdiag_nnz_saved(:)
+  character(len=16), save :: solver_saved = ''
   integer, allocatable, save :: recvcounts_saved(:), displs_saved(:)
   real(8), allocatable, save :: x_local_saved(:)
+  integer, save :: last_ksp_iters = 0
+  real(8), save :: last_ksp_rnorm = 0.0d0
 #else
   integer, save :: comm_rank_saved = 0
   integer, save :: comm_size_saved = 1
@@ -126,11 +143,6 @@ contains
     if (.not. HF_VEC_IS_NULL(bb_saved)) call VecDestroy(bb_saved, ierr)
     if (.not. HF_VEC_IS_NULL(xx_saved)) call VecDestroy(xx_saved, ierr)
     if (.not. HF_KSP_IS_NULL(ksp_saved)) call KSPDestroy(ksp_saved, ierr)
-    if (allocated(ia_saved)) deallocate(ia_saved)
-    if (allocated(ja_saved)) deallocate(ja_saved)
-    if (allocated(aval_saved)) deallocate(aval_saved)
-    if (allocated(diag_nnz_saved)) deallocate(diag_nnz_saved)
-    if (allocated(offdiag_nnz_saved)) deallocate(offdiag_nnz_saved)
     if (allocated(recvcounts_saved)) deallocate(recvcounts_saved)
     if (allocated(displs_saved)) deallocate(displs_saved)
     if (allocated(x_local_saved)) deallocate(x_local_saved)
@@ -142,11 +154,15 @@ contains
     ksp_saved = PETSC_NULL_KSP
 #endif
     initialized = .false.
+    matrix_current = .false.
     use_gpu_backend = .false.
     backend_saved = .false.
+    solver_saved = ''
     n_saved = 0
     row_start_saved = 1
     row_end_saved = 0
+    last_ksp_iters = 0
+    last_ksp_rnorm = 0.0d0
   end subroutine petsc_cleanup
 
   !!!##################################################################
@@ -190,31 +206,6 @@ contains
     row_end = row_start + local_rows - 1
   end subroutine compute_partition
 
-  subroutine preallocate_local_rows(n, ia, ja)
-    integer, intent(in) :: n
-    integer, intent(in) :: ia(:), ja(:)
-    integer :: local_row, global_row, entry_idx, nlocal
-    integer :: diag_begin, diag_end
-
-    nlocal = max(0, row_end_saved - row_start_saved + 1)
-    allocate(diag_nnz_saved(nlocal), offdiag_nnz_saved(nlocal))
-    diag_nnz_saved = 0
-    offdiag_nnz_saved = 0
-
-    diag_begin = row_start_saved
-    diag_end = row_end_saved
-    do local_row = 1, nlocal
-      global_row = row_start_saved + local_row - 1
-      do entry_idx = ia(global_row), ia(global_row + 1) - 1
-        if (ja(entry_idx) >= diag_begin .and. ja(entry_idx) <= diag_end) then
-          diag_nnz_saved(local_row) = diag_nnz_saved(local_row) + 1
-        else
-          offdiag_nnz_saved(local_row) = offdiag_nnz_saved(local_row) + 1
-        end if
-      end do
-    end do
-  end subroutine preallocate_local_rows
-
   subroutine build_distributed_matrix(n, ia, ja, aval)
     integer, intent(in) :: n
     integer, intent(in) :: ia(:), ja(:)
@@ -223,11 +214,32 @@ contains
     PetscInt :: row_idx(1)
     PetscInt, allocatable :: cols0(:)
     PetscScalar, allocatable :: vals0(:)
+    PetscInt, allocatable :: diag_nnz(:), offdiag_nnz(:)
     integer :: ierr, global_row, local_row, nlocal, row_nnz, max_row_nnz
+    integer :: entry_idx, diag_begin, diag_end
 
-    call preallocate_local_rows(n, ia, ja)
     nlocal = max(0, row_end_saved - row_start_saved + 1)
-    max_row_nnz = max(1, maxval(ia(2:n + 1) - ia(1:n)))
+    allocate(diag_nnz(nlocal), offdiag_nnz(nlocal))
+    diag_nnz = 0
+    offdiag_nnz = 0
+    diag_begin = row_start_saved
+    diag_end = row_end_saved
+    do local_row = 1, nlocal
+      global_row = row_start_saved + local_row - 1
+      do entry_idx = ia(global_row), ia(global_row + 1) - 1
+        if (ja(entry_idx) >= diag_begin .and. ja(entry_idx) <= diag_end) then
+          diag_nnz(local_row) = diag_nnz(local_row) + 1
+        else
+          offdiag_nnz(local_row) = offdiag_nnz(local_row) + 1
+        end if
+      end do
+    end do
+
+    max_row_nnz = 1
+    if (nlocal > 0) then
+      max_row_nnz = max(1, maxval(ia(row_start_saved + 1:row_end_saved + 1) - &
+                                    ia(row_start_saved:row_end_saved)))
+    end if
 
     call MatCreate(PETSC_COMM_WORLD, A_saved, ierr)
     call MatSetSizes(A_saved, nlocal, nlocal, n, n, ierr)
@@ -240,8 +252,11 @@ contains
 #else
     call MatSetType(A_saved, MATAIJ, ierr)
 #endif
-    call MatSeqAIJSetPreallocation(A_saved, 0, diag_nnz_saved, ierr)
-    call MatMPIAIJSetPreallocation(A_saved, 0, diag_nnz_saved, 0, offdiag_nnz_saved, ierr)
+    if (comm_size_saved == 1) then
+      call MatSeqAIJSetPreallocation(A_saved, 0, diag_nnz, ierr)
+    else
+      call MatMPIAIJSetPreallocation(A_saved, 0, diag_nnz, 0, offdiag_nnz, ierr)
+    end if
 
     allocate(cols0(max_row_nnz), vals0(max_row_nnz))
     do local_row = 1, nlocal
@@ -254,61 +269,31 @@ contains
       vals0(1:row_nnz) = aval(ia(global_row):ia(global_row + 1) - 1)
       call MatSetValues(A_saved, 1, row_idx, row_nnz, cols0, vals0, INSERT_VALUES, ierr)
     end do
-    deallocate(cols0, vals0)
+    deallocate(cols0, vals0, diag_nnz, offdiag_nnz)
 
     call MatAssemblyBegin(A_saved, MAT_FINAL_ASSEMBLY, ierr)
     call MatAssemblyEnd(A_saved, MAT_FINAL_ASSEMBLY, ierr)
   end subroutine build_distributed_matrix
 
-  subroutine update_distributed_matrix(n, ia, ja, aval)
+  !!!##################################################################
+  !!! Upload/assemble the matrix and configure the KSP solver once.
+  !!! Repeated calls with an already-current matrix are a no-op.
+  !!!##################################################################
+  subroutine petsc_setup_matrix(n, ia, ja, aval, rtol, maxit)
     integer, intent(in) :: n
     integer, intent(in) :: ia(:), ja(:)
     real(8), intent(in) :: aval(:)
-
-    PetscInt :: row_idx(1)
-    PetscInt, allocatable :: cols0(:)
-    PetscScalar, allocatable :: vals0(:)
-    integer :: ierr, global_row, local_row, nlocal, row_nnz, max_row_nnz
-
-    nlocal = max(0, row_end_saved - row_start_saved + 1)
-    max_row_nnz = max(1, maxval(ia(2:n + 1) - ia(1:n)))
-    allocate(cols0(max_row_nnz), vals0(max_row_nnz))
-
-    call MatZeroEntries(A_saved, ierr)
-    do local_row = 1, nlocal
-      global_row = row_start_saved + local_row - 1
-      row_nnz = ia(global_row + 1) - ia(global_row)
-      if (row_nnz <= 0) cycle
-
-      row_idx(1) = global_row - 1
-      cols0(1:row_nnz) = ja(ia(global_row):ia(global_row + 1) - 1) - 1
-      vals0(1:row_nnz) = aval(ia(global_row):ia(global_row + 1) - 1)
-      call MatSetValues(A_saved, 1, row_idx, row_nnz, cols0, vals0, INSERT_VALUES, ierr)
-    end do
-    deallocate(cols0, vals0)
-
-    call MatAssemblyBegin(A_saved, MAT_FINAL_ASSEMBLY, ierr)
-    call MatAssemblyEnd(A_saved, MAT_FINAL_ASSEMBLY, ierr)
-  end subroutine update_distributed_matrix
-
-  subroutine solve_petsc_csr(n, ia, ja, aval, b, x, rtol, maxit)
-    integer, intent(in) :: n
-    integer, intent(in) :: ia(:), ja(:)
-    real(8), intent(in) :: aval(:), b(:)
-    real(8), intent(inout) :: x(:)
     real(8), intent(in) :: rtol
     integer, intent(in) :: maxit
 
     PC :: pc
-    PetscScalar, pointer :: barray(:), xarray(:)
     integer :: ierr, its
-    real(8) :: rnorm
     logical :: rebuild_needed, want_gpu
     integer :: nlocal, rank_idx
     character(len=16) :: solver_name, base_solver
 
-    if (size(ia) /= n + 1) stop 'solve_petsc_csr: ia size mismatch'
-    if (size(b) /= n .or. size(x) /= n) stop 'solve_petsc_csr: vector size mismatch'
+    if (size(ia) /= n + 1) stop 'petsc_setup_matrix: ia size mismatch'
+    if (size(ja) /= size(aval)) stop 'petsc_setup_matrix: ja/aval size mismatch'
 
     solver_name = trim(adjustl(solver_type))
     want_gpu = solver_is_gpu(solver_name)
@@ -323,166 +308,188 @@ contains
       stop 1
     end if
 
-    rebuild_needed = .false.
-    if (.not. initialized) rebuild_needed = .true.
-    if (n /= n_saved) rebuild_needed = .true.
-    if (want_gpu .neqv. backend_saved) rebuild_needed = .true.
-
-    if (.not. rebuild_needed .and. allocated(ia_saved)) then
-      if (size(ia_saved) /= size(ia) .or. size(ja_saved) /= size(ja) .or. size(aval_saved) /= size(aval)) then
-        rebuild_needed = .true.
-      else if (.not. all(ia_saved == ia - 1) .or. .not. all(ja_saved == ja - 1)) then
-        rebuild_needed = .true.
-      end if
+    rebuild_needed = .not. initialized
+    if (initialized) then
+      if (.not. matrix_current) rebuild_needed = .true.
+      if (n /= n_saved) rebuild_needed = .true.
+      if (want_gpu .neqv. backend_saved) rebuild_needed = .true.
+      if (trim(solver_name) /= trim(solver_saved)) rebuild_needed = .true.
     end if
 
-    if (rebuild_needed) then
-      if (initialized) call petsc_cleanup()
+    if (.not. rebuild_needed) return
 
-      use_gpu_backend = want_gpu
-      backend_saved = want_gpu
+    if (initialized) call petsc_cleanup()
 
-      call compute_partition(n, comm_rank_saved, comm_size_saved, row_start_saved, row_end_saved)
-      nlocal = max(0, row_end_saved - row_start_saved + 1)
+    use_gpu_backend = want_gpu
+    backend_saved = want_gpu
+    solver_saved = trim(solver_name)
 
-      allocate(ia_saved(size(ia)), ja_saved(size(ja)), aval_saved(size(aval)))
-      ia_saved = ia - 1
-      ja_saved = ja - 1
-      aval_saved = aval
+    call compute_partition(n, comm_rank_saved, comm_size_saved, row_start_saved, row_end_saved)
+    nlocal = max(0, row_end_saved - row_start_saved + 1)
 
-      call build_distributed_matrix(n, ia, ja, aval)
-
+    if (comm_size_saved > 1) then
       allocate(recvcounts_saved(comm_size_saved), displs_saved(comm_size_saved))
       do rank_idx = 0, comm_size_saved - 1
         call compute_partition(n, rank_idx, comm_size_saved, ierr, its)
         recvcounts_saved(rank_idx + 1) = max(0, its - ierr + 1)
         displs_saved(rank_idx + 1) = ierr - 1
       end do
-
       allocate(x_local_saved(max(1, nlocal)))
+    end if
 
-      call VecCreate(PETSC_COMM_WORLD, bb_saved, ierr)
-      call VecSetSizes(bb_saved, nlocal, n, ierr)
+    call build_distributed_matrix(n, ia, ja, aval)
+
+    call VecCreate(PETSC_COMM_WORLD, bb_saved, ierr)
+    call VecSetSizes(bb_saved, nlocal, n, ierr)
 #ifdef HEATFLOW_GPU
-      if (use_gpu_backend) then
-        call VecSetType(bb_saved, VECCUDA, ierr)
-      else
-        call VecSetType(bb_saved, VECMPI, ierr)
-      end if
-#else
+    if (use_gpu_backend) then
+      call VecSetType(bb_saved, VECCUDA, ierr)
+    else
       call VecSetType(bb_saved, VECMPI, ierr)
+    end if
+#else
+    call VecSetType(bb_saved, VECMPI, ierr)
 #endif
-      call VecDuplicate(bb_saved, xx_saved, ierr)
+    call VecDuplicate(bb_saved, xx_saved, ierr)
 
-      call KSPCreate(PETSC_COMM_WORLD, ksp_saved, ierr)
-      call KSPSetOperators(ksp_saved, A_saved, A_saved, ierr)
-      call KSPGetPC(ksp_saved, pc, ierr)
+    call KSPCreate(PETSC_COMM_WORLD, ksp_saved, ierr)
+    call KSPSetOperators(ksp_saved, A_saved, A_saved, ierr)
+    call KSPGetPC(ksp_saved, pc, ierr)
 
 #ifdef HEATFLOW_GPU
-      if (petsc_is_root()) then
-        if (want_gpu) then
-          write(*,'(A)') ' [Backend] GPU (CUDA): MATAIJCUSPARSE + VECCUDA'
-        else
-          write(*,'(A)') ' [Backend] CPU: MATAIJ + VECMPI'
-        end if
+    if (petsc_is_root()) then
+      if (want_gpu) then
+        write(*,'(A)') ' [Backend] GPU (CUDA): MATAIJCUSPARSE + VECCUDA'
+      else
+        write(*,'(A)') ' [Backend] CPU: MATAIJ + VECMPI'
       end if
+    end if
 #endif
 
-      select case (trim(base_solver))
-        case ('gamg')
-          call PCSetType(pc, PCGAMG, ierr)
-          call KSPSetType(ksp_saved, KSPGMRES, ierr)
-          call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
-          if (petsc_is_root()) then
-            write(*,'(A,I0,A)') ' [Solver] Using GAMG (Algebraic Multigrid) with GMRES across ', &
-                 comm_size_saved, ' MPI ranks'
-          end if
+    select case (trim(base_solver))
+      case ('gamg')
+        call PCSetType(pc, PCGAMG, ierr)
+        call KSPSetType(ksp_saved, KSPGMRES, ierr)
+        call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
+        if (petsc_is_root()) then
+          write(*,'(A,I0,A)') ' [Solver] Using GAMG (Algebraic Multigrid) with GMRES across ', &
+               comm_size_saved, ' MPI ranks'
+        end if
 
-        case ('ilu')
-          call KSPSetType(ksp_saved, KSPBCGS, ierr)
-          call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
+      case ('ilu')
+        call KSPSetType(ksp_saved, KSPBCGS, ierr)
+        call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
 #ifdef HEATFLOW_GPU
-          if (want_gpu) then
-            if (comm_size_saved == 1) then
-              call PCSetType(pc, PCILU, ierr)
-              call PCFactorSetMatSolverType(pc, MATSOLVERCUSPARSE, ierr)
-              if (petsc_is_root()) then
-                write(*,'(A)') ' [Solver] Using GPU ILU(0) via cuSPARSE with BiCGSTAB (1 MPI rank)'
-              end if
-            else
-              ! PETSc has no parallel cuSPARSE ILU factorisation.
-              call PCSetType(pc, PCJACOBI, ierr)
-              if (petsc_is_root()) then
-                write(*,'(A)') ' [Warning] ilu_gpu is only supported on 1 MPI rank;'
-                write(*,'(A,I0,A)') '           falling back to GPU Jacobi across ', &
-                     comm_size_saved, ' ranks'
-              end if
+        if (want_gpu) then
+          if (comm_size_saved == 1) then
+            call PCSetType(pc, PCILU, ierr)
+            call PCFactorSetMatSolverType(pc, MATSOLVERCUSPARSE, ierr)
+            if (petsc_is_root()) then
+              write(*,'(A)') ' [Solver] Using GPU ILU(0) via cuSPARSE with BiCGSTAB (1 MPI rank)'
             end if
           else
-            call PCSetType(pc, PCILU, ierr)
+            call PCSetType(pc, PCJACOBI, ierr)
             if (petsc_is_root()) then
-              write(*,'(A,I0,A)') ' [Solver] Using ILU preconditioner with BiCGSTAB across ', &
-                   comm_size_saved, ' MPI ranks'
+              write(*,'(A)') ' [Warning] ilu_gpu is only supported on 1 MPI rank;'
+              write(*,'(A,I0,A)') '           falling back to GPU Jacobi across ', &
+                   comm_size_saved, ' ranks'
             end if
           end if
-#else
+        else
           call PCSetType(pc, PCILU, ierr)
           if (petsc_is_root()) then
             write(*,'(A,I0,A)') ' [Solver] Using ILU preconditioner with BiCGSTAB across ', &
                  comm_size_saved, ' MPI ranks'
           end if
+        end if
+#else
+        call PCSetType(pc, PCILU, ierr)
+        if (petsc_is_root()) then
+          write(*,'(A,I0,A)') ' [Solver] Using ILU preconditioner with BiCGSTAB across ', &
+               comm_size_saved, ' MPI ranks'
+        end if
 #endif
 
-        case ('jacobi')
-          call PCSetType(pc, PCJACOBI, ierr)
-          call KSPSetType(ksp_saved, KSPBCGS, ierr)
-          call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
-          if (petsc_is_root()) then
-            write(*,'(A,I0,A)') ' [Solver] Using Jacobi preconditioner with BiCGSTAB across ', &
-                 comm_size_saved, ' MPI ranks'
-          end if
+      case ('jacobi')
+        call PCSetType(pc, PCJACOBI, ierr)
+        call KSPSetType(ksp_saved, KSPBCGS, ierr)
+        call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
+        if (petsc_is_root()) then
+          write(*,'(A,I0,A)') ' [Solver] Using Jacobi preconditioner with BiCGSTAB across ', &
+               comm_size_saved, ' MPI ranks'
+        end if
 
-        case ('lu')
-          call PCSetType(pc, PCLU, ierr)
-          call KSPSetType(ksp_saved, KSPPREONLY, ierr)
-          call KSPSetInitialGuessNonzero(ksp_saved, PETSC_FALSE, ierr)
-          if (petsc_is_root()) then
-            write(*,'(A,I0,A)') ' [Solver] Using direct LU solver across ', comm_size_saved, ' MPI ranks'
-          end if
+      case ('lu')
+        call PCSetType(pc, PCLU, ierr)
+        call KSPSetType(ksp_saved, KSPPREONLY, ierr)
+        call KSPSetInitialGuessNonzero(ksp_saved, PETSC_FALSE, ierr)
+        if (petsc_is_root()) then
+          write(*,'(A,I0,A)') ' [Solver] Using direct LU solver across ', comm_size_saved, ' MPI ranks'
+        end if
 
-        case default
-          if (petsc_is_root()) then
-            write(*,'(A,A)') ' [Warning] Unknown preconditioner: ', trim(solver_name)
-            write(*,'(A)') '           Defaulting to ILU'
-          end if
-          call PCSetType(pc, PCILU, ierr)
-          call KSPSetType(ksp_saved, KSPBCGS, ierr)
-          call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
-      end select
+      case default
+        if (petsc_is_root()) then
+          write(*,'(A,A)') ' [Warning] Unknown preconditioner: ', trim(solver_name)
+          write(*,'(A)') '           Defaulting to ILU'
+        end if
+        call PCSetType(pc, PCILU, ierr)
+        call KSPSetType(ksp_saved, KSPBCGS, ierr)
+        call KSPSetInitialGuessNonzero(ksp_saved, PETSC_TRUE, ierr)
+    end select
 
-      call KSPSetTolerances(ksp_saved, rtol, PETSC_DEFAULT_REAL, PETSC_DEFAULT_REAL, maxit, ierr)
-      call KSPSetNormType(ksp_saved, KSP_NORM_UNPRECONDITIONED, ierr)
-      call KSPSetFromOptions(ksp_saved, ierr)
+    call KSPSetTolerances(ksp_saved, rtol, PETSC_DEFAULT_REAL, PETSC_DEFAULT_REAL, maxit, ierr)
+    call KSPSetNormType(ksp_saved, KSP_NORM_UNPRECONDITIONED, ierr)
+    call KSPSetFromOptions(ksp_saved, ierr)
 
-      initialized = .true.
-      n_saved = n
-    else
-      if (any(aval_saved /= aval)) then
-        aval_saved = aval
-        call update_distributed_matrix(n, ia, ja, aval)
-      end if
+    initialized = .true.
+    matrix_current = .true.
+    n_saved = n
+  end subroutine petsc_setup_matrix
+
+  subroutine petsc_last_stats(its, rnorm)
+    integer, intent(out) :: its
+    real(8), intent(out) :: rnorm
+    its = last_ksp_iters
+    rnorm = last_ksp_rnorm
+  end subroutine petsc_last_stats
+
+  logical function petsc_matrix_ready()
+    petsc_matrix_ready = initialized .and. matrix_current
+  end function petsc_matrix_ready
+
+  subroutine petsc_invalidate_matrix()
+    matrix_current = .false.
+  end subroutine petsc_invalidate_matrix
+
+  !!!##################################################################
+  !!! Solve A x = b using the already-uploaded matrix/KSP setup.
+  !!! Only vector data is exchanged; no matrix re-assembly occurs.
+  !!!##################################################################
+  subroutine solve_petsc_rhs(b, x)
+    real(8), intent(in) :: b(:)
+    real(8), intent(inout) :: x(:)
+
+    PetscScalar, pointer :: barray(:), xarray(:)
+    integer :: ierr, its, n, nlocal
+    real(8) :: rnorm
+
+    if (.not. initialized .or. .not. matrix_current) then
+      stop 'solve_petsc_rhs: matrix has not been uploaded'
     end if
+    n = size(b)
+    if (size(x) /= n) stop 'solve_petsc_rhs: vector size mismatch'
+    if (n /= n_saved) stop 'solve_petsc_rhs: size changed since matrix setup'
 
     nlocal = max(0, row_end_saved - row_start_saved + 1)
 
-    call VecGetArrayWrite(bb_saved, barray, ierr)
-    call VecGetArrayWrite(xx_saved, xarray, ierr)
+    HF_VEC_GET_ARRAY(bb_saved, barray, ierr)
+    HF_VEC_GET_ARRAY(xx_saved, xarray, ierr)
     if (nlocal > 0) then
       barray(1:nlocal) = b(row_start_saved:row_end_saved)
       xarray(1:nlocal) = x(row_start_saved:row_end_saved)
     end if
-    call VecRestoreArrayWrite(bb_saved, barray, ierr)
-    call VecRestoreArrayWrite(xx_saved, xarray, ierr)
+    HF_VEC_RESTORE_ARRAY(bb_saved, barray, ierr)
+    HF_VEC_RESTORE_ARRAY(xx_saved, xarray, ierr)
 
     call KSPSolve(ksp_saved, bb_saved, xx_saved, ierr)
     if (ierr /= 0) then
@@ -492,15 +499,38 @@ contains
 
     call KSPGetIterationNumber(ksp_saved, its, ierr)
     call KSPGetResidualNorm(ksp_saved, rnorm, ierr)
+    last_ksp_iters = its
+    last_ksp_rnorm = rnorm
 
-    if (nlocal > 0) then
-      call VecGetArrayRead(xx_saved, xarray, ierr)
-      x_local_saved(1:nlocal) = xarray(1:nlocal)
-      call VecRestoreArrayRead(xx_saved, xarray, ierr)
+    if (comm_size_saved == 1) then
+      HF_VEC_GET_ARRAY_READ(xx_saved, xarray, ierr)
+      if (nlocal > 0) x(row_start_saved:row_end_saved) = xarray(1:nlocal)
+      HF_VEC_RESTORE_ARRAY_READ(xx_saved, xarray, ierr)
+    else
+      HF_VEC_GET_ARRAY_READ(xx_saved, xarray, ierr)
+      if (nlocal > 0) x_local_saved(1:nlocal) = xarray(1:nlocal)
+      HF_VEC_RESTORE_ARRAY_READ(xx_saved, xarray, ierr)
+      call MPI_Allgatherv(x_local_saved, nlocal, MPI_DOUBLE_PRECISION, x, &
+           recvcounts_saved, displs_saved, MPI_DOUBLE_PRECISION, PETSC_COMM_WORLD, ierr)
     end if
+  end subroutine solve_petsc_rhs
 
-    call MPI_Allgatherv(x_local_saved, nlocal, MPI_DOUBLE_PRECISION, x, recvcounts_saved, displs_saved, &
-         MPI_DOUBLE_PRECISION, PETSC_COMM_WORLD, ierr)
+  !!!##################################################################
+  !!! Backwards-compatible one-shot API (uploads then solves).
+  !!!##################################################################
+  subroutine solve_petsc_csr(n, ia, ja, aval, b, x, rtol, maxit)
+    integer, intent(in) :: n
+    integer, intent(in) :: ia(:), ja(:)
+    real(8), intent(in) :: aval(:), b(:)
+    real(8), intent(inout) :: x(:)
+    real(8), intent(in) :: rtol
+    integer, intent(in) :: maxit
+
+    if (size(ia) /= n + 1) stop 'solve_petsc_csr: ia size mismatch'
+    if (size(b) /= n .or. size(x) /= n) stop 'solve_petsc_csr: vector size mismatch'
+    call petsc_invalidate_matrix()
+    call petsc_setup_matrix(n, ia, ja, aval, rtol, maxit)
+    call solve_petsc_rhs(b, x)
   end subroutine solve_petsc_csr
 
 #else
@@ -545,5 +575,45 @@ contains
     end if
     stop 1
   end subroutine solve_petsc_csr
+
+  subroutine petsc_setup_matrix(n, ia, ja, aval, rtol, maxit)
+    integer, intent(in) :: n
+    integer, intent(in) :: ia(:), ja(:)
+    real(8), intent(in) :: aval(:)
+    real(8), intent(in) :: rtol
+    integer, intent(in) :: maxit
+    if (petsc_is_root()) then
+       write(0,*) 'ERROR: solver = "', trim(solver_type), '" requires PETSc,'
+       write(0,*) '       but this binary was compiled without PETSc.'
+       write(0,*) '       Set solver = legacy or rebuild with PETSc available.'
+    end if
+    stop 1
+  end subroutine petsc_setup_matrix
+
+  subroutine solve_petsc_rhs(b, x)
+    real(8), intent(in) :: b(:)
+    real(8), intent(inout) :: x(:)
+    if (petsc_is_root()) then
+       write(0,*) 'ERROR: solver = "', trim(solver_type), '" requires PETSc,'
+       write(0,*) '       but this binary was compiled without PETSc.'
+       write(0,*) '       Set solver = legacy or rebuild with PETSc available.'
+    end if
+    stop 1
+  end subroutine solve_petsc_rhs
+
+  subroutine petsc_last_stats(its, rnorm)
+    integer, intent(out) :: its
+    real(8), intent(out) :: rnorm
+    its = 0
+    rnorm = 0.0d0
+  end subroutine petsc_last_stats
+
+  logical function petsc_matrix_ready()
+    petsc_matrix_ready = .false.
+  end function petsc_matrix_ready
+
+  subroutine petsc_invalidate_matrix()
+    ! no PETSc matrix in a legacy-only build
+  end subroutine petsc_invalidate_matrix
 #endif
 end module petsc_solver

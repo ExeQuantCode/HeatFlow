@@ -19,12 +19,16 @@ module setup
    use mpi
   use inputs, only: nx, ny, nz, NA, grid, time_step, kappaBoundx1, kappaBoundy1, kappaBoundz1 
   use inputs, only: Check_Sparse_Full, Check_Stability, ntime,IVERB, Periodicx, Periodicy
-  use inputs, only: Periodicz, solver_type ! 
-  use hmatrixmod, only: hmatrixfunc
-  use globe_data, only:  ra, Temp_cur, Temp_p, Temp_pp,inverse_time, heat, lin_rhoc, Q_P
+  use inputs, only: Periodicz, solver_type, TempDepProp
+  use hmatrixmod, only: hmatrixfunc, prepare_hmatrix_row, hmatrix_from_faces
+  use globe_data, only:  ra, Temp_p, Temp_pp, inverse_time, heat, lin_rhoc, heated_volume, heated_temp
   use globe_data, only: acsr, ja, ia
   use solver, only: SRSin
   use materials, only: material
+  use heating, only: init_heater_cache, invalidate_heater_cache
+  use boundary_vector, only: init_boundary_cache, invalidate_boundary_cache
+  use cattaneo, only: init_cattaneo_cache, invalidate_cattaneo_cache
+  use petsc_solver, only: petsc_invalidate_matrix
   implicit none
   
   public :: set_global_variables
@@ -36,21 +40,25 @@ module setup
 !!! This allocates arrays and builds the apropreate H matrix
 !!!#################################################################################################
    subroutine set_global_variables()
-      integer(int12) :: ix,iy,iz,index
+      integer(int12) :: ix,iy,iz,index,k
       integer :: ierr, comm_rank
       logical :: is_root
       real(real12) :: kappa,heat_capacity,rho,tau, em
+      integer(int12), parameter :: mat_cache_max = 256
+      integer(int12) :: mat_cache_ids(mat_cache_max), mat_cache_n, imat, cidx
+      real(real12) :: mat_cache_kappa(mat_cache_max), mat_cache_hc(mat_cache_max), &
+           mat_cache_rho(mat_cache_max), mat_cache_tau(mat_cache_max), mat_cache_em(mat_cache_max)
+      logical :: cache_hit
 
       call MPI_Comm_rank(MPI_COMM_WORLD, comm_rank, ierr)
       is_root = (comm_rank == 0)
 
-      allocate(Temp_cur(nx, ny, nz))
       allocate(Temp_p(NA))
       allocate(Temp_pp(NA))
       allocate(lin_rhoc(NA))
-      allocate(Q_P(NA))
-      Q_P(:) = 0.0_real12
       heat = 0.0_real12
+      heated_volume = 0.0_real12
+      heated_temp = 0.0_real12
       inverse_time = 1.0_real12/time_step
       !---------------------------------------------------
       ! A Sign material properties to the grid construction
@@ -62,6 +70,7 @@ module setup
          write(*,'(A,I10,A)') " Processing ", NA, " grid cells..."
       end if
       index = 0
+      mat_cache_n = 0
       do iz = 1, nz
          ! Progress reporting every 10% for large grids
          if (is_root .and. mod(iz-1, max(1,nz/10)) == 0 .and. iz > 1) then
@@ -70,8 +79,42 @@ module setup
          do iy = 1, ny
             do ix = 1, nx
             index = index + 1
-            CALL material(grid(ix,iy,iz)%imaterial_type,&
-                 kappa,heat_capacity,rho,tau, em)
+            imat = grid(ix,iy,iz)%imaterial_type
+            cache_hit = .false.
+            cidx = 0
+            if (mat_cache_n .gt. 0 .and. mat_cache_ids(mat_cache_n) .eq. imat) then
+               cidx = mat_cache_n
+               cache_hit = .true.
+            else
+               do k = 1, mat_cache_n
+                  if (mat_cache_ids(k) .eq. imat) then
+                     cidx = k
+                     cache_hit = .true.
+                     exit
+                  end if
+               end do
+            end if
+            if (.not. cache_hit) then
+               kappa = 0.0_real12; heat_capacity = 0.0_real12
+               rho = 0.0_real12; tau = 0.0_real12; em = 0.0_real12
+               CALL material(imat, kappa, heat_capacity, rho, tau, em)
+               if (mat_cache_n .lt. mat_cache_max) then
+                  mat_cache_n = mat_cache_n + 1
+                  cidx = mat_cache_n
+                  mat_cache_ids(cidx) = imat
+                  mat_cache_kappa(cidx) = kappa
+                  mat_cache_hc(cidx) = heat_capacity
+                  mat_cache_rho(cidx) = rho
+                  mat_cache_tau(cidx) = tau
+                  mat_cache_em(cidx) = em
+               end if
+            else
+               kappa = mat_cache_kappa(cidx)
+               heat_capacity = mat_cache_hc(cidx)
+               rho = mat_cache_rho(cidx)
+               tau = mat_cache_tau(cidx)
+               em = mat_cache_em(cidx)
+            end if
             grid(ix,iy,iz)%kappa = kappa
             grid(ix,iy,iz)%rho = rho
             grid(ix,iy,iz)%heat_capacity = heat_capacity
@@ -101,6 +144,17 @@ module setup
       end if
       !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+      ! Precompute time-independent per-cell/step data while the grid is still
+      ! available. These caches are used by the hot simulation loop.
+      call init_heater_cache()
+      call init_boundary_cache()
+      call init_cattaneo_cache()
+
+      ! Once the matrix and caches have been built, the large per-cell derived
+      ! type is no longer needed for a normal simulation.
+      if (TempDepProp .eq. 0 .and. .not. Check_Sparse_Full) then
+         if (allocated(grid)) deallocate(grid)
+      end if
 
    end subroutine set_global_variables
 !!!#################################################################################################
@@ -142,6 +196,8 @@ module setup
       real(real12) :: H0 ! Holds the value of the H matrix
       integer(int12) :: i, j, count, k, row ! i and j are the row and column of the H matrix
       integer(int12) :: nnz_estimate
+      integer(int12) :: row_x, row_y, row_z
+      real(real12) :: alpha_row, A_row, B_row, D_row, E_row, F_row, G_row
       ! Holds the values to add to the row to get the column
       integer(int12), allocatable, dimension(:) :: addit 
       ! Temporary arrays for building each row
@@ -154,6 +210,14 @@ module setup
       
       ra%n = NA ! The number of rows in the H matrix
       ra%len = 0
+      if (NA .gt. int(huge(1), int12)) then
+         write(0,*) 'ERROR: NA exceeds 32-bit index limit:', NA
+         stop 1
+      end if
+      call petsc_invalidate_matrix()
+      call invalidate_boundary_cache()
+      call invalidate_heater_cache()
+      call invalidate_cattaneo_cache()
       addit = [1] ! The values to add to the row to get the column
       if (Periodicx) addit = [addit, (nx-1)]
       if (ny .gt. 1) addit = [addit, nx] ! Add the values to add to the row to get the column
@@ -163,6 +227,10 @@ module setup
 
       max_row_size = 1 + 2*size(addit,1)
       nnz_estimate = NA * max_row_size
+      if (nnz_estimate .gt. int(huge(1), int12)) then
+         write(0,*) 'ERROR: matrix nonzeros exceed 32-bit index limit:', nnz_estimate
+         stop 1
+      end if
 
       if (allocated(acsr)) deallocate(acsr)
       if (allocated(ja)) deallocate(ja)
@@ -193,34 +261,42 @@ module setup
          end if
          
          row_count = 0
-         
+
+         ! Compute the six face conductivities and alpha once for this row,
+         ! then reuse them for the diagonal and every neighbour entry.
+         call prepare_hmatrix_row(row, row_x, row_y, row_z, alpha_row, &
+              A_row, B_row, D_row, E_row, F_row, G_row)
+
          ! Diagonal element
          j = row
          row_count = row_count + 1
-         H0 = hmatrixfunc(row, j)
+         H0 = hmatrix_from_faces(row, j, row_x, row_y, row_z, alpha_row, &
+              A_row, B_row, D_row, E_row, F_row, G_row)
          row_vals(row_count) = H0
          row_cols(row_count) = j
-         
-         ! Off-diagonal elements (process in column-sorted order for CSR)
+
+         ! Off-diagonal elements
          ! First pass: collect all neighbors
          do k = 1, size(addit,1)
             j = row + addit(k)
             if (j > NA) cycle ! Skip if out of bounds
-            
-            H0 = hmatrixfunc(row, j)
+
+            H0 = hmatrix_from_faces(row, j, row_x, row_y, row_z, alpha_row, &
+                 A_row, B_row, D_row, E_row, F_row, G_row)
             if (abs(H0) >= TINY) then
                row_count = row_count + 1
                row_vals(row_count) = H0
                row_cols(row_count) = j
             end if
          end do
-         
+
          ! Second pass: collect reverse neighbors (j < row)
          do k = 1, size(addit,1)
             j = row - addit(k)
             if (j < 1) cycle ! Skip if out of bounds
-            
-            H0 = hmatrixfunc(row, j)
+
+            H0 = hmatrix_from_faces(row, j, row_x, row_y, row_z, alpha_row, &
+                 A_row, B_row, D_row, E_row, F_row, G_row)
             if (abs(H0) >= TINY) then
                row_count = row_count + 1
                row_vals(row_count) = H0
@@ -244,12 +320,9 @@ module setup
       
       ra%len = count
       
-      ! Trim arrays to actual size if we over-estimated
-      if (count < size(acsr)) then
-         if (is_root) write(*,'(A,I12,A,I12)') " Trimming arrays from ", size(acsr), " to ", count
-         call trim_csr_arrays(acsr, ja, count)
-      end if
-      
+      ! Deliberately do not trim via a temporary second full copy: the
+      ! unused tail is small (boundary rows only) and trimming doubled peak
+      ! matrix memory during setup.  ra%len records the actual entry count.
       deallocate(addit, row_vals, row_cols)
       if (is_root) write(*,'(A,I12,A)') " CSR matrix built successfully. Actual nonzeros: ", count, ""
    end subroutine sparse_Hmatrix

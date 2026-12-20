@@ -91,6 +91,8 @@ module inputs
   integer(int12) :: IVERB, ntime, nx, ny, nz, icattaneo, isteady, NA, write_every, T_decimals
   ! what cells to write to txt file
   integer(int12) :: start_ix, end_ix, start_iy, end_iy, start_iz, end_iz, TempDepProp, heated_steps
+  integer(int12) :: solver_maxit
+  real(real12) :: solver_rtol
   ! flags
   logical :: Check_Sparse_Full, Check_Stability, Check_Steady_State
   logical :: WriteToTxt, LPercentage, InputTempDis, CompressedOutput, HDF5Output
@@ -338,7 +340,7 @@ contains
   subroutine read_param(unit)
     implicit none
     integer:: unit, Reason
-    integer,dimension(47)::readvar
+    integer,dimension(49)::readvar
     character(1024)::buffer
 
     readvar(:)=0
@@ -376,6 +378,8 @@ contains
     BR = 1.0
     CG_dir = ' '
     solver_type = 'ilu'
+    solver_rtol = 1.0e-10_real12
+    solver_maxit = 500000
     T_decimals = 3
     CG_x_p = .FALSE.
     CG_x_m = .FALSE.
@@ -463,6 +467,8 @@ contains
        CALL assignS(buffer,"solver",solver_type,readvar(45))
        CALL assignI(buffer,"T_decimals",T_decimals,readvar(46))
        CALL assignL(buffer,"_HDF5Output",HDF5Output,readvar(47))
+       CALL assignD(buffer,"solver_rtol",solver_rtol,readvar(48))
+       CALL assignI(buffer,"solver_maxit",solver_maxit,readvar(49))
        !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
     end do
@@ -496,6 +502,9 @@ contains
     ! normalise the solver selection to lower case
     !--------------------------------------------------
     solver_type = to_lower(solver_type)
+    ! Optional solver settings: defaults apply when omitted from param.in.
+    if (readvar(48) .eq. 0) readvar(48) = 1
+    if (readvar(49) .eq. 0) readvar(49) = 1
     !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
@@ -537,6 +546,22 @@ contains
         end if
         stop
      end select
+
+     !--------------------------------------------------
+     ! Error on invalid solver tolerances
+     !--------------------------------------------------
+     if (solver_rtol .le. 0.0_real12) then
+        if (is_root) then
+           write(6,*) 'ERROR: solver_rtol must be positive'
+        end if
+        stop 1
+     end if
+     if (solver_maxit .le. 0) then
+        if (is_root) then
+           write(6,*) 'ERROR: solver_maxit must be positive'
+        end if
+        stop 1
+     end if
 
      !--------------------------------------------------
      ! Error on invalid T_decimals
@@ -794,6 +819,8 @@ contains
        write(6,'(A35,A12)')     '   Periodic      = ', Periodic
        write(6,'(A35,F12.5)')   '   T_BathCG      = ', T_BathCG
        write(6,'(A35,A)')       '   solver        = ', trim(solver_type)
+       write(6,'(A35,ES12.4)')  '   solver_rtol   = ', solver_rtol
+       write(6,'(A35,I12)')     '   solver_maxit  = ', solver_maxit
        write(6,'(A35,I6)')      '   T_decimals    = ', T_decimals
        write(6,'(A35,F12.5)')   '   BR            = ', BR
        write(6,'(A35,I6)')      '   start_ix      = ', start_ix

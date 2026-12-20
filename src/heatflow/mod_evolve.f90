@@ -1,47 +1,47 @@
 !!!#################################################################################################
 !!! Module to evolve the system for one time step.
-!!! This module contains the subroutines:
-!!!   -simulate, Evolve the system for one time step.
-!!! This module contains the variables:
-!!!   -S, The source vector.
-!!!   -x, The temperature vector.
-!!!   -Q, The heat vector.
-!!!   -Qdens, The heat density vector.
-!!!   -S_CAT, The Cattaneo correction vector.
-!!!   -B, The boundary vector.
-!!!   -ncg, The number of CG iterations.
-!!!   -itol, The tolerance method used to calculate error.
-!!!   -itmax, The max number of iterations.
-!!!   -iter, The number of the final iteration. 
-!!!   -err, The error of the final iteration.
-!!!   -tol, The convergence criteria.
-!!!   -iss, The Sparse Storage type (1=SRS, 2=SDS).
+!!! The hot path constructs the RHS in place from cached boundary/heating/
+!!! Cattaneo data, reuses persistent work buffers, and solves with the
+!!! already-assembled linear system.
 !!! Author: Harry Mclean, Frank Davies, Steven Hepplestone
 !!!#################################################################################################
 
 module evolution
   use constants, only: real12, int12, TINY
-  use inputs, only: NA, icattaneo, isteady, nx, ny, nz, IVERB,T_System, time_step, grid, power_in
-  use inputs, only: TempDepProp, solver_type
+  use inputs, only: NA, icattaneo, isteady, IVERB, time_step, power_in
+  use inputs, only: TempDepProp, solver_type, Check_Sparse_Full
+  use inputs, only: solver_rtol, solver_maxit
   use sptype, only: I4B
   use solver, only: linbcg
   use globe_data, only: Temp_p, Temp_pp, inverse_time, heat, lin_rhoc
   use globe_data, only: acsr, ja, ia
-  use heating, only: heater
-  use boundary_vector, only: boundary
-  use cattaneo, only: S_catS
-!   use tempdep, only: ChangeProp 
-   use petsc_solver, only: solve_petsc_csr
+  use heating, only: heater_apply_to_rhs, has_heater, last_heater_q_sum
+  use boundary_vector, only: apply_boundary_to_rhs
+  use cattaneo, only: add_cattaneo_to_rhs
+  use petsc_solver, only: petsc_setup_matrix, solve_petsc_rhs, petsc_matrix_ready, petsc_last_stats
 
   implicit none
 
   private
   public :: simulate
-  
-  ! Module-level variables for PETSc (persist across time steps)
-  integer, allocatable, save :: ia32(:), ja32(:)   ! 32-bit copies for PETSc
+
+  ! Persistent per-step work buffers (no per-timestep automatic arrays/copies
+  ! of multiple full-grid vectors).
+  real(real12), allocatable, save :: S_work(:)
+  real(real12), allocatable, save :: x_work(:)
+  logical, save :: buffers_ready = .false.
 
 contains
+
+  subroutine ensure_buffers()
+    if (.not. buffers_ready .or. .not. allocated(S_work) .or. &
+        .not. allocated(x_work) .or. size(S_work) /= NA) then
+      if (allocated(S_work)) deallocate(S_work)
+      if (allocated(x_work)) deallocate(x_work)
+      allocate(S_work(NA), x_work(NA))
+      buffers_ready = .true.
+    end if
+  end subroutine ensure_buffers
 
 !!!#################################################################################################
 !!! Subroutine to evolve the system for one time step.
@@ -50,194 +50,124 @@ contains
 !!!#################################################################################################
   subroutine simulate(itime)
     integer(int12), intent(in) :: itime
-    real(real12), dimension(NA) :: S, Q, Qdens, S_CAT, B
-    real(real12), dimension(:), allocatable :: x
-    integer:: ncg, itol, itmax !, iss
+    integer :: itol, itmax, NA32
     integer(I4B) :: iter
-    real(real12) :: e, err, tol
-    integer :: NA32
+    integer :: ksp_its
+    real(real12) :: err, tol, ksp_rnorm
 
-    !----------------------
-    ! Initialize vectors
-    !----------------------
-    B = 0.0_real12
-    Q = 0.0_real12
-    Qdens = 0.0_real12
-    S_CAT = 0.0_real12
-    S = 0.0_real12
-    !^^^^^^^^^^^^^^^^^^^^^
-    
-    !--------------------------------
-    ! Calculate boundary Vector
-    !--------------------------------
-    
-    CALL boundary(B)
-    if (IVERB .gt. 3) write(*,*) "B average", sum(B)/size(B)
-    if (IVERB .gt. 4) write(*,*) "B", B
+    call ensure_buffers()
 
-    if (any(isnan(B(:)))) then
-       write(0,*) "fatal error: NAN in B vector"
-       stop 1
-    end if
-    !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-    !--------------------------------
-    ! Calculate heat
-    !--------------------------------
-    if (any(grid%iheater .gt. 0)) then
-       CALL heater(itime, Q, Qdens)
-
-       if (any(isnan(Q(:)))) then
-            write(0,*) "fatal error: NAN in Q vector"
-            stop 1
-         end if
-       if (any(isnan(Qdens(:)))) then
-            write(0,*) "fatal error: NAN in Qdens vector"
-            stop 1
-         end if
-    end if
-    
-    if (IVERB .gt. 3) heat = heat + sum(Q(:))
-    !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-    !------------------------------------------
-    ! Calculate Cattaneo correction
-    !------------------------------------------
-    if ( iCAttaneo .eq. 1) then
-       CALL S_catS(S_CAT)
-       if (IVERB .gt. 3) write(*,*) "S_CAT average", sum(S_CAT)/size(S_CAT)
-       if (IVERB .gt. 4) write(*,*) "S_CAT", S_CAT
-       if (any(isnan(S_CAT))) then
-            write(*,*) "fatal error: NAN in S_CAT vector"
-            stop 1
-         end if
-    end if
-    !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    itol = 1
+    tol = solver_rtol
+    itmax = int(solver_maxit)
+    iter = 0
+    err = 0.0_real12
 
     !---------------------------------------------
-    ! Construct S vector 
+    ! Construct S vector directly in the work buffer
     !---------------------------------------------
-    if ( iSteady .eq. 0 ) then
-       S = - inverse_time * Temp_p * lin_rhoc - Qdens - B
-       if (IVERB .gt. 3) then
-          write(*,*) "S construction diagnostics:"
-          write(*,*) "  inverse_time =", inverse_time
-          write(*,*) "  Temp_p avg =", sum(Temp_p)/size(Temp_p)
-          write(*,*) "  lin_rhoc avg =", sum(lin_rhoc)/size(lin_rhoc)
-          write(*,*) "  Qdens avg =", sum(Qdens)/size(Qdens)
-          write(*,*) "  B avg =", sum(B)/size(B)
-          write(*,*) "  -inverse_time*Temp_p*lin_rhoc avg =", sum(-inverse_time*Temp_p*lin_rhoc)/size(Temp_p)
-          write(*,*) "  S before S_CAT avg =", sum(S)/size(S)
-       end if
-       if ( iCAttaneo  .eq. 1) then
-          S = S + S_CAT
-       end if
+    if (isteady .eq. 0) then
+       S_work = -inverse_time * Temp_p * lin_rhoc
     else
-       S = -Qdens - B
+       S_work = 0.0_real12
     end if
-    !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    if (IVERB .gt.3) write(*,*) "S average", sum(S)/size(S)
-    if (IVERB .gt.4) write(*,*) "S", S
-    
-    if (any(isnan(S(:)))) then
-       write(0,*) "fatal error: NAN in S vector"
-       stop 1
+
+    ! Subtract heat density at heated cells (only those cells contribute)
+    if (has_heater()) then
+       call heater_apply_to_rhs(itime, S_work)
+       if (IVERB .gt. 3) heat = heat + last_heater_q_sum
     end if
-    
-   !----------------------------------------------------
-   ! Call the CG method to solve the equation Ax=b.
-   !---------------------------------------------------
-   ! b/S:     Input - the b vector.
-   ! x:     Input/Output - initial guess for x, overwritten with the final solution.
-   ! itol:  Input - sets the tolerance method used to calculate error.
-   ! tol:   Input - sets the convergence criteria.
-   ! itmax: Input - sets the max number of iterations.
-   ! iter:  Output - gives the number of the final iteration.
-   ! err:   Output - records the error of the final iteration.
-   ! iss:   Input - sets the Sparse Storage type (1=SRS, 2=SDS).
-   !  x=Temp_p+(Temp_p-Temp_pp)
-   !  if (any(x-Temp_p .lt. TINY)) x=x+TINY !avoid nan solver issue
-    itol=1
-    tol=1.e-32_real12
-    itmax=500000
-    ncg = 0
-    iter= 0
-    err=E
 
-   !  call bicgstab(acsr, ia, ja, S, itmax, Temp_p, x, iter)
-   
-   ! Allocate and initialize x with a good initial guess
-   allocate(x(NA))
-   x = Temp_p + (Temp_p - Temp_pp)
-   if (any(x - Temp_p .lt. TINY)) x = x + TINY ! avoid nan solver issue
+    ! Subtract boundary contributions at boundary cells only
+    call apply_boundary_to_rhs(S_work)
 
-   if (solver_type .eq. 'legacy') then
-      ! Legacy conjugate gradient solver (matrix read from ra via globe_data)
-      CALL linbcg(S, x, itol=int(itol,I4B), tol=tol, itmax=int(itmax,I4B), iter=iter, err=err)
-   else
-   ! Debug: Print initial guess statistics
-   if (IVERB .gt. 3) then
-      write(*,*) "========== PETSc Solver Diagnostics =========="
-      write(*,*) "Time step:", itime
-      write(*,*) "Initial guess x: min=", minval(x), " max=", maxval(x), " avg=", sum(x)/size(x)
-      write(*,*) "RHS S: min=", minval(S), " max=", maxval(S), " avg=", sum(S)/size(S)
-      write(*,*) "Temp_p: min=", minval(Temp_p), " max=", maxval(Temp_p), " avg=", sum(Temp_p)/size(Temp_p)
-      write(*,*) "Matrix acsr: min=", minval(acsr), " max=", maxval(acsr), " avg=", sum(acsr)/size(acsr)
-      write(*,*) "Matrix size: n=", NA32, " nnz=", size(acsr)
-   end if
-
-   ! Convert to 32-bit integers for PETSc (only on first call)
-   if (.not. allocated(ia32)) then
-      allocate(ia32(size(ia)), ja32(size(ja)))
-      ia32 = int(ia, kind=kind(ia32))
-      ja32 = int(ja, kind=kind(ja32))
-   end if
-   NA32 = int(NA, kind=kind(NA32))
-
-   call solve_petsc_csr(NA32, ia32, ja32, acsr, S, x, tol, itmax)
-
-   ! Debug: Print solution statistics and verify solution
-   if (IVERB .gt. 3) then
-      write(*,*) "Solution x after PETSc: min=", minval(x), " max=", maxval(x), " avg=", sum(x)/size(x)
-      write(*,*) "Temperature change: avg(x-Temp_p)=", sum(x-Temp_p)/size(x)
-      write(*,*) "Max temperature change: ", maxval(abs(x-Temp_p))
-      write(*,*) "=============================================="
-   end if
-
-   ! Note: Don't deallocate ia32, ja32 - keep them for next time step
-   end if
-
-
-   ! CALL solve_pardiso(acsr, S, ia, ja, x)
-          
-   !
-    if (any(isnan(x(:)))) then
-       write(0,*) "fatal error: NAN in x tempurature vector"
-       write(0,*) 'time step ', itime, "      T   ", sum(Temp_p)/size(Temp_p), E ,iter
-       write(0,*) 'time step ',itime, "      x   ", sum(x)/size(x), E ,iter
-       stop 1
+    ! Add Cattaneo correction on the unsteady path
+    if (isteady .eq. 0 .and. icattaneo .eq. 1) then
+       call add_cattaneo_to_rhs(S_work)
     end if
-   !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   !------------------------------------------------------------------------------------------------
-   ! Update the temperature vector and properties if the temperature dependent properties are used.
-   !------------------------------------------------------------------------------------------------
-    if (IVERB .gt. 4) then !print out the average temperature and energy
-      write(*,*) 
-      write(*,*) 'time step ', itime, "      T   ", sum(Temp_p)/size(Temp_p), E ,iter
-      write(*,*) 'time step ',itime, "      x   ", sum(x)/size(x), E ,iter
+
+    if (IVERB .gt. 4) then
+       if (any(isnan(S_work(:)))) then
+          write(0,*) "fatal error: NAN in S vector"
+          stop 1
+       end if
+       write(*,*) "S average", sum(S_work)/size(S_work)
     end if
-    
+
+    !---------------------------------------------
+    ! Initial guess in persistent solution buffer
+    !---------------------------------------------
+    x_work = Temp_p + (Temp_p - Temp_pp)
+    if (any(x_work - Temp_p .lt. TINY)) x_work = x_work + TINY
+
+    if (solver_type .eq. 'legacy') then
+       ! Legacy conjugate gradient solver (matrix read from ra via globe_data)
+       CALL linbcg(S_work, x_work, itol=int(itol,I4B), tol=tol, &
+            itmax=int(itmax,I4B), iter=iter, err=err)
+    else
+       if (IVERB .gt. 4) then
+          write(*,*) "========== PETSc Solver Diagnostics =========="
+          write(*,*) "Time step:", itime
+          write(*,*) "Initial guess x: min=", minval(x_work), " max=", maxval(x_work), &
+               " avg=", sum(x_work)/size(x_work)
+          write(*,*) "RHS S: min=", minval(S_work), " max=", maxval(S_work), &
+               " avg=", sum(S_work)/size(S_work)
+          if (allocated(acsr)) then
+             write(*,*) "Matrix acsr: min=", minval(acsr), " max=", maxval(acsr), &
+                  " avg=", sum(acsr)/size(acsr)
+             write(*,*) "Matrix size: n=", NA, " nnz=", size(acsr)
+          end if
+       end if
+
+       ! Assemble/upload the matrix only on the first step (or after the
+       ! matrix has been explicitly invalidated, e.g. by a new setup).
+       if (.not. petsc_matrix_ready()) then
+          if (.not. allocated(acsr) .or. .not. allocated(ia) .or. .not. allocated(ja)) then
+             write(0,*) 'ERROR: PETSc matrix is not ready and CSR arrays are unavailable'
+             stop 1
+          end if
+          NA32 = int(NA, kind=kind(NA32))
+          call petsc_setup_matrix(NA32, ia, ja, acsr, tol, itmax)
+          ! The PETSc matrix now owns all data it needs. Release the global CSR
+          ! copies unless the legacy path/debugging/check mode still needs them.
+          if (TempDepProp .eq. 0 .and. .not. Check_Sparse_Full) then
+             if (allocated(acsr)) deallocate(acsr)
+             if (allocated(ja)) deallocate(ja)
+             if (allocated(ia)) deallocate(ia)
+          end if
+       end if
+
+       call solve_petsc_rhs(S_work, x_work)
+       if (IVERB .gt. 2) then
+          call petsc_last_stats(ksp_its, ksp_rnorm)
+          write(*,'(A,I0,A,ES12.4,A,I0)') ' PDE solver: its=', ksp_its, &
+               ' residual=', ksp_rnorm, ' step=', itime
+       end if
+
+       if (IVERB .gt. 4) then
+          write(*,*) "Solution x after PETSc: min=", minval(x_work), " max=", maxval(x_work), &
+               " avg=", sum(x_work)/size(x_work)
+          write(*,*) "Temperature change: avg(x-Temp_p)=", sum(x_work-Temp_p)/size(x_work)
+          write(*,*) "Max temperature change: ", maxval(abs(x_work-Temp_p))
+          write(*,*) "=============================================="
+       end if
+    end if
+
+    if (IVERB .gt. 4) then
+       if (any(isnan(x_work(:)))) then
+          write(0,*) "fatal error: NAN in x temperature vector"
+          write(0,*) 'time step ', itime, "      T   ", sum(Temp_p)/size(Temp_p), err
+          write(0,*) 'time step ', itime, "      x   ", sum(x_work)/size(x_work), err
+          stop 1
+       end if
+    end if
+
+    !------------------------------------------------------------------------------------------------
+    ! Update the temperature vector
+    !------------------------------------------------------------------------------------------------
     Temp_pp = Temp_p
-    Temp_p = x
-
-   !  if (TempDepProp .eq. 1) then
-   !    CALL ChangeProp()
-   !  end if
-   !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    Temp_p = x_work
 
   end subroutine simulate
 
-
-
 end module evolution
-
