@@ -59,22 +59,18 @@ contains
    !!! ... the indices i and j.  
    !!!########################################################################
 
-  function hmatrixfunc(i, j) result(H)
-    implicit none
-    integer(int12), intent(in) :: i, j
-    integer(int12) :: x, y, z
-    ! xp is x plus and xm is x minus
-    integer(int12) :: xp, yp, zp, xm, ym, zm 
-    real(real12) :: alpha, A, B, D, E, F, G 
-    real(real12) :: H
+  subroutine prepare_hmatrix_row(i, x, y, z, alpha, A, B, D, E, F, G)
+    integer(int12), intent(in) :: i
+    integer(int12), intent(out) :: x, y, z
+    real(real12), intent(out) :: alpha, A, B, D, E, F, G
+    integer(int12) :: xp, yp, zp, xm, ym, zm
 
     ! Calculate x, y, and z based on the 1D index i
     x = altmod(i,nx)
     y = mod((i-altmod(i,nx))/nx,ny)+1
     z = (i-altmod(i,nx*ny))/(nx*ny)+1
-   
+
     alpha = calculate_alpha(x,y,z, i)
-    ! apply periodic boundries on the self term by mapping over shoots back into cell 
     xp = x + 1; xm = x - 1
     zp = z + 1; zm = z - 1
     yp = y + 1; ym = y - 1
@@ -91,58 +87,24 @@ contains
        if ( zm .lt.  1 ) zm = nz
     end if
 
-
-    !if ( CG_x_p ) then
-    !  if ( xm .lt. 1 ) A = 0.0_real12
-    !  else
-    !     A = calculate_conductivity(xm, y, z, x, y, z)
-    !  end if
-    !end if  
-    !if ( CG_x_m ) then
-    !   if ( xp .gt. nx ) B = 0.0_real12
-    !   else
-    !      B = calculate_conductivity(xp, y, z, x, y, z)
-    !   end if
-    !end if
-    !  if ( CG_y_p ) then
-    !     if ( ym .lt. 1 ) D = 0.0_real12
-    !     else
-    !        D = calculate_conductivity(x, ym, z, x, y, z)
-    !     end if
-    !  end if
-    !  if ( CG_y_m ) then
-    !     if ( yp .gt. ny ) E = 0.0_real12
-    !     else
-    !        E = calculate_conductivity(x, yp, z, x, y, z)
-    !     end if
-    !  end if
-    !  if ( CG_z_p ) then
-    !     if ( zm .lt. 1 ) F = 0.0_real12
-    !     else
-    !        F = calculate_conductivity(x, y, zm, x, y, z)
-    !     end if
-    !  end if
-    !  if ( CG_z_m ) then
-    !     if ( zp .gt. nz ) G = 0.0_real12
-    !     else
-    !        G = calculate_conductivity(x, y, zp, x, y, z)
-    !     end if
-    !  end if
-
-
     A = calculate_conductivity(xm, y, z, x, y, z)
     B = calculate_conductivity(xp, y, z, x, y, z)
     D = calculate_conductivity(x, ym, z, x, y, z)
     E = calculate_conductivity(x, yp, z, x, y, z)
-    F = calculate_conductivity(x, y, zm, x, y, z) 
-    G = calculate_conductivity(x, y, zp, x, y, z)  
+    F = calculate_conductivity(x, y, zm, x, y, z)
+    G = calculate_conductivity(x, y, zp, x, y, z)
+  end subroutine prepare_hmatrix_row
+
+  pure function hmatrix_from_faces(i, j, x, y, z, alpha, A, B, D, E, F, G) result(H)
+    integer(int12), intent(in) :: i, j, x, y, z
+    real(real12), intent(in) :: alpha, A, B, D, E, F, G
+    real(real12) :: H
 
     ! Determine the value of H based on the relationship between i and j
     H=0.0_real12
     if ((i-j) .eq. 0)  then
-
       H = -(A + B + D + E + F + G ) - alpha  ! Diagonal term (self interaction)
-    end if 
+    end if
 
     if ((i-j) .eq. 1) then
       if (x .eq. 1) then
@@ -150,7 +112,7 @@ contains
       else
          H = A ! X left neighbor (left cell interaction)
       end if
-    end if 
+    end if
 
     if ((i-j) .eq. -1) then
       if (x .eq. nx) then
@@ -165,86 +127,81 @@ contains
         H=0.0_real12
       else
         H = D  ! Y down neighbor (down cell interaction)
-      end if 
-    end if 
+      end if
+    end if
     if ((i-j) .eq. -nx) then
       if (y.eq.ny) then
         H=0.0_real12
       else
         H = E  ! Y up neighbor (up cell interaction)
-      end if 
-    end if 
+      end if
+    end if
 
     if ((i-j) .eq. (nx*ny)) then
       if (z.eq. 1) then
         H=0.0_real12
      else
-        !write(*,*) 'F   this is forward (in) z',F
-         H = F  ! Z in neighbor (forward cell interaction) !!!Frank had this as G during testing
+         H = F  ! Z in neighbor (forward cell interaction)
       end if
-    end if 
+    end if
 
     if ((i-j) .eq. -(nx*ny)) then
       if (z .eq. nz) then
         H=0.0_real12
-     else  
-        !write(*,*) 'G   this is backward (out) z?',G
-        H = G  ! Z out neighbor (backward cell interaction) !!!Frank Had this as F during testing
+     else
+        H = G  ! Z out neighbor (backward cell interaction)
       end if
    end if
-   
+
    if( Periodicx ) then
       if ( (i-j) .eq. -(nx-1) ) then
          if (x .eq. 1) then
             H = A  ! X right periodic neighbor
-         else
-            !H=0.0_real12
          end if
       end if
       if ( (i-j) .eq. (nx-1) ) then
          if (x .eq. nx) then
             H = B  ! X left periodic neighbor
-         else
-            !H=0.0_real12
          end if
       end if
    end if
-      
+
    if( Periodicy ) then
       if ( (i-j) .eq. -(ny-1)*nx ) then
          if (y .eq. 1) then
             H = D  ! Y up periodic neighbor
-         else
-            !H=0.0_real12
          end if
       end if
       if ( (i-j) .eq. (ny-1)*nx ) then
          if (y .eq. ny) then
             H = E  ! Y down periodic neighbor
-         else
-            !H=0.0_real12
          end if
       end if
    end if
-      
+
    if( Periodicz ) then
       if ( (i-j) .eq. -(nz-1)*nx*ny ) then
          if (z .eq. 1) then
             H = F  ! Z out periodic neighbor
-         else
-            !H=0.0_real12
          end if
       end if
       if ( (i-j) .eq. (nz-1)*nx*ny ) then
          if (z .eq. nz) then
-            !write(*,*) 'G   this is backward (out) z?',G
             H = G  ! Z in periodic neighbor
-         else
-            !H=0.0_real12
          end if
       end if
    end if
-   
+  end function hmatrix_from_faces
+
+  function hmatrixfunc(i, j) result(H)
+    implicit none
+    integer(int12), intent(in) :: i, j
+    integer(int12) :: x, y, z
+    real(real12) :: alpha, A, B, D, E, F, G
+    real(real12) :: H
+
+    call prepare_hmatrix_row(i, x, y, z, alpha, A, B, D, E, F, G)
+    H = hmatrix_from_faces(i, j, x, y, z, alpha, A, B, D, E, F, G)
   end function hmatrixfunc
   !!!########################################################################
 

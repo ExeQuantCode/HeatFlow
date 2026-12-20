@@ -55,6 +55,8 @@ This file uses a `KEYWORD = VALUE` format. Comments can be added using `!`.
 | `heattime` | Integer | `0` | Number of steps for which heating is applied (case 2). |
 | `TempDepProp`| Integer | `0` | Flag for temperature dependent properties. |
 | `solver` | String | `ilu` | Linear solver. CPU: `legacy` (original CG solver), `ilu`, `lu`, `gamg`, `jacobi`. GPU build only: `ilu_gpu` (single-rank cuSPARSE ILU; multi-rank falls back to GPU Jacobi) and `jacobi_gpu`. |
+| `solver_rtol` | Double | `1e-10` | Relative residual tolerance passed to the linear solver. Earlier versions used hard-coded `1e-32`; lower values increase solve cost. |
+| `solver_maxit` | Integer | `500000` | Maximum linear-solver iterations. |
 
 #### Boundary & Conditions
 | Keyword | Type | Default | Description |

@@ -32,7 +32,7 @@ program HEATFLOW_V0_3
    use petsc_solver, only: petsc_gpu_available
 
   implicit none
-   real(real12) :: cpustart, cpuend, cpustart2, progress
+   real(real12) :: cpustart, cpuend, cpustart2, cpustart_sim, progress
    integer(int12) :: itime
 
    !-------------------------------------------------------------!
@@ -103,6 +103,7 @@ program HEATFLOW_V0_3
    ! run simulation for 'ntime' time steps                       !
    !-------------------------------------------------------------!
 
+   CALL cpu_time(cpustart_sim)
    do itime=1,ntime 
 
       if (petsc_is_root() .and. iverb.eq.0) then
@@ -125,9 +126,11 @@ program HEATFLOW_V0_3
                              
       ! Write results                           
       if (petsc_is_root()) CALL data_write(itime)
-      if (petsc_is_root() .and. IVERB.ge.3) CALL final_print
                                                                  
    end do  
+   CALL cpu_time(cpustart2)
+   if (petsc_is_root() .and. IVERB.ge.1) write(*,'(A,F12.6)') &
+   ' time to complete simulation=', cpustart2-cpustart_sim
    CALL petsc_finalize()
                                                       
    !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^!

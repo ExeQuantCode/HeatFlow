@@ -50,73 +50,80 @@ module output
   use output_hdf5, only: write_hdf5_data, finalize_hdf5
   use globe_data, only: Temp_p,Temp_pp, heat, heated_volume, logname
   implicit none
-  
+
+  ! Persistent output packing buffers.  The full-grid output array used to be
+  ! an automatic 3-D array recreated (and filled from Temp_p) on every call,
+  ! even for timesteps where no output was written.
+  real(real12), allocatable, save :: Temp_cur_out(:,:,:)
+  real(real12), allocatable, save :: CT_out(:,:,:)
+  logical, save :: output_buffers_ready = .false.
+
 contains
+
+  subroutine ensure_output_buffers()
+    if (.not. output_buffers_ready .or. .not. allocated(Temp_cur_out)) then
+      if (allocated(Temp_cur_out)) deallocate(Temp_cur_out)
+      allocate(Temp_cur_out(nx, ny, nz))
+      output_buffers_ready = .true.
+    end if
+  end subroutine ensure_output_buffers
   subroutine data_write(itime)
     implicit none
     integer(int12), intent(in) :: itime
-    real(real12), dimension(nx,ny,nz) :: CT, Temp_cur
     integer(int12) :: ix, iy, iz, indexA
     character(len=1024) :: file_prefix, file_extension, outdir
     character(len=64) :: tform
     integer :: logunit
-    
+    logical :: needs_pack, write_now
+
     logunit = 20
     file_prefix = 'Temperture_'
     outdir=trim(output_dir)//'/'
     file_extension = '.out'
-    ! Runtime format for the temperature values: Fw.d with d = T_decimals ...
-    ! ... (fixed number of decimal places, e.g. 100.001 and 1000.001 for d=3)
     write(tform,'(A,I0,A,I0,A)') '(*(F', T_decimals+10, '.', T_decimals, ',1X))'
-    
-    !---------------------------------------
-    !  make a 3d array
-    !---------------------------------------
-    indexA=1
-    do iz = 1, nz
-       do iy = 1, ny
-          do ix = 1, nx
-             Temp_cur(ix,iy,iz) = Temp_p(indexA)
-             indexA = indexA+1
+
+    ! Determine whether any code path actually consumes the packed field.
+    needs_pack = .false.
+    if (itime .eq. 1 .and. (.not. Test_run) .and. (.not. HDF5Output)) then
+       needs_pack = .true.
+    end if
+    write_now = (.not. Test_run) .and. (mod(itime, write_every) .eq. 0)
+    if (write_now) then
+       if (HDF5Output .or. CompressedOutput .or. WriteToTxt) needs_pack = .true.
+    end if
+    if (Check_Steady_State .and. itime .gt. 1) needs_pack = .true.
+
+    if (needs_pack) then
+       call ensure_output_buffers()
+       indexA = 1
+       do iz = 1, nz
+          do iy = 1, ny
+             do ix = 1, nx
+                Temp_cur_out(ix,iy,iz) = Temp_p(indexA)
+                indexA = indexA + 1
+             end do
           end do
        end do
-    end do
-    !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
+    end if
 
     if (itime .eq. 1) then
-    ! Needs logica testing does not make sense
        if(Test_run) then
-          !---------------------------------------
-          ! open test output files                
-          !---------------------------------------
           open(unit=33,file=trim(output_dir)//'/Power.txt')
           open(unit=30, file=trim(output_dir)//'/Test.txt')
-          !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
        elseif (.not. HDF5Output) then
-          !---------------------------------------
-          ! find most recent log file and open it
-          !---------------------------------------
           CALL last_log(logname,outdir)
           if (CompressedOutput) then
              open(logunit,file=logname, status='unknown', access='stream', position='append')
              write(logunit) real((itime-1)*(time_step), kind=real12)
-             write(logunit) (Temp_cur(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
+             write(logunit) (Temp_cur_out(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
           else
              open(logunit,file=logname)
-            !  print*, logunit
-            !  print*, logname
              write(logunit,tform) real((itime-1)*(time_step)), &
-                  (Temp_cur(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
+                  (Temp_cur_out(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
           end if
           close(logunit)
-          !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
        end if
     end if
-
-
-
-
 
     !---------------------------------------
     ! write out to log file
@@ -125,20 +132,18 @@ contains
        if (mod(itime, write_every) .eq. 0) then
           if (HDF5Output) then
              write(*, *) 'Writing Temperature (HDF5) to file'
-             call write_hdf5_data(itime, Temp_cur)
+             call write_hdf5_data(itime, Temp_cur_out)
           elseif (CompressedOutput) then
              write(*, *) 'Writing Temperature (Compressed) to file'
              open(logunit,file=logname, status='unknown', access='stream', position='append')
              write(logunit) real((itime-1)*(time_step), kind=real12)
-             write(logunit) (Temp_cur(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
+             write(logunit) (Temp_cur_out(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
              close(logunit)
           elseif (WriteToTxt) then
              write(*, *) 'Writing Temperature difference to file'
-             ! print*, logunit
-             ! print*, logname
              open(logunit,file=logname, status='old', position='append')
              write(logunit,tform) real((itime-1)*(time_step)), &
-                (Temp_cur(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
+                (Temp_cur_out(start_ix:end_ix, start_iy:end_iy, start_iz:end_iz))
              close(logunit)
           end if
        end if
@@ -146,18 +151,17 @@ contains
     !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
     !---------------------------------------
-    ! Test steady state 
+    ! Test steady state
     !---------------------------------------
-    ! write(*,*) 'Writing Temperature to file'
-    !write(30,*) REAL(itime)*time_step, ((T_matrix(i)-T_Bath),i=1,e)
     if (Check_Steady_State) then
        if (itime.gt.1) then
           write(*,*) 'Checking for steady state'
+          if (.not. allocated(CT_out)) allocate(CT_out(nx, ny, nz))
           open(unit=32,file='./Tests/outputs/Temperature_Steady.txt')
-          read(32,*) CT
+          read(32,*) CT_out
           close(32)
-          if (any(abs(Temp_cur-CT).gt.TINY)) then
-             write(*,*) Temp_cur(1,1,1), CT(1,1,1)
+          if (any(abs(Temp_cur_out-CT_out).gt.TINY)) then
+             write(*,*) Temp_cur_out(1,1,1), CT_out(1,1,1)
              write(*,*) 'Steady state not reached'
              stop
           else
@@ -166,7 +170,7 @@ contains
        end if
     end if
     !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    
+
     !---------------------------------------
     ! final step print and closes
     !---------------------------------------
@@ -174,11 +178,11 @@ contains
        if (.not.Test_run) close(logunit)
        if (HDF5Output) call finalize_hdf5()
        CALL final_print()
+       if (allocated(Temp_cur_out)) deallocate(Temp_cur_out)
+       if (allocated(CT_out)) deallocate(CT_out)
+       output_buffers_ready = .false.
     end if
     !^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-  
-  ! call PlotdeltaT(itime)
 
  end subroutine data_write
 !!!########################################################################

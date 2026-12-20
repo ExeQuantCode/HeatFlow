@@ -6,7 +6,7 @@ module test_mod_setup_mod
     use inputs, only: T_Bathx1, T_Bathx2, T_Bathy1, T_Bathy2, T_Bathz1, T_Bathz2, T_BathCG
     use inputs, only: Check_Sparse_Full, Check_Stability
     use setup, only: set_global_variables, sparse_Hmatrix, stability, build_Hmatrix, SparseToReal
-    use globe_data, only: ra, Temp_cur, Temp_p, Temp_pp, inverse_time, heat, lin_rhoc, Q_P
+    use globe_data, only: ra, Temp_p, Temp_pp, inverse_time, heat, lin_rhoc
     implicit none
     
 contains
@@ -78,15 +78,20 @@ subroutine test_set_global_variables(success)
     call set_global_variables()
     
     ! Verify results
-    if (allocated(Temp_cur) .and. allocated(Temp_p) .and. allocated(Temp_pp)) then
+    if (allocated(Temp_p) .and. allocated(Temp_pp)) then
         write(*,*) "  PASS: Arrays allocated correctly"
     else
         write(*,*) "  FAIL: Array allocation error"
         success = .false.
     end if
+    ! Normal setup releases the per-cell grid once caches/matrix are built.
+    if (allocated(grid)) then
+        write(*,*) "  FAIL: grid was not released after setup"
+        success = .false.
+    end if
 
     ! Cleanup
-    deallocate(grid)
+    if (allocated(grid)) deallocate(grid)
 end subroutine
 
 subroutine test_sparse_hmatrix(success)

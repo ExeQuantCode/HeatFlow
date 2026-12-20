@@ -22,7 +22,7 @@ end subroutine run_tests_mod_heating
 ! Test subroutine for the case of constant heating (iheater=1)
 !--------------------------------------------------------------------
 subroutine test_heater_constant_heating(hcase)
-    use globe_data, only: Q_P, Temp_p
+    use globe_data, only: Temp_p
     use inputs, only: nx, ny, nz, NA, power_in, time_step, heated_steps, freq, T_Bath, grid
     implicit none
     
@@ -59,23 +59,20 @@ subroutine test_heater_constant_heating(hcase)
     end do
     allocate(Q_test(NA), Qdens_test(NA))
     
-    ! Reset Q_P
-    allocate(Q_P(NA))
-    Q_P = 0.0_real12
     ! Call the subroutine under test
     call heater(itime, Q_test, Qdens_test)
     
     ! (Optional) Print checks
     ! write(*,*) "Test Heater Constant Heating Results:", Q_test
     
-    deallocate(Q_test, Qdens_test, Q_P, grid, Temp_p)
+    deallocate(Q_test, Qdens_test, grid, Temp_p)
 end subroutine test_heater_constant_heating
 
 !--------------------------------------------------------------------
 ! Test subroutine for the case of no heating (iheater=0)
 !--------------------------------------------------------------------
 subroutine test_heater_no_heating()
-    use globe_data, only: Q_P, Temp_p
+    use globe_data, only: Temp_p
     use constants, only: real12, int12
     use inputs, only: nx, ny, nz, NA, power_in, time_step, heated_steps, freq, T_Bath, grid
     implicit none
@@ -112,17 +109,13 @@ subroutine test_heater_no_heating()
     end do
     allocate(Q_test(NA), Qdens_test(NA))
 
-    ! Reset Q_P
-    allocate(Q_P(NA))
-    Q_P = 0.0_real12
-
     ! Call the subroutine under test
     call heater(itime, Q_test, Qdens_test)
 
     ! (Optional) Print checks
     ! write(*,*) "Test Heater No Heating Results:", Q_test
 
-    deallocate(Q_test, Qdens_test, Q_P, grid, Temp_p)
+    deallocate(Q_test, Qdens_test, grid, Temp_p)
 end subroutine test_heater_no_heating
     
 end module Heating_test
